@@ -1,0 +1,78 @@
+version = 1
+
+[[rules]]
+id = "deny-tf-destroy-auto"
+tool = "terraform"
+action = "deny"
+risk = "critical"
+match_subcommand = ["destroy"]
+reason = "terraform destroy is blocked by default policy"
+suggested_fix = "Run terraform plan -destroy for review, or remove resource explicitly via PR."
+
+[[rules]]
+id = "approve-tf-apply"
+tool = "terraform"
+action = "require_approval"
+risk = "high"
+match_subcommand = ["apply", "import", "state"]
+reason = "Mutating terraform command requires human approval"
+
+[[rules]]
+id = "deny-kubectl-delete-namespace"
+tool = "kubectl"
+action = "deny"
+risk = "critical"
+match_subcommand = ["delete"]
+match_any_arg = ["ns", "namespace", "namespaces"]
+reason = "Deleting namespaces is blocked"
+
+[[rules]]
+id = "deny-kubectl-exec-shell"
+tool = "kubectl"
+action = "deny"
+risk = "high"
+match_subcommand = ["exec"]
+reason = "Interactive pod exec is blocked by default policy"
+
+[[rules]]
+id = "approve-kubectl-mutate"
+tool = "kubectl"
+action = "require_approval"
+risk = "high"
+match_subcommand = ["apply", "delete", "patch", "scale", "rollout", "edit", "replace", "cordon", "drain", "taint"]
+reason = "Mutating kubectl command requires human approval"
+
+[[rules]]
+id = "deny-docker-privileged"
+tool = "docker"
+action = "deny"
+risk = "critical"
+match_any_arg = ["--privileged", "-v=/:/", "/var/run/docker.sock"]
+reason = "Privileged or host-root/docker-sock mounts are blocked"
+
+[[rules]]
+id = "approve-docker-mutate"
+tool = "docker"
+action = "require_approval"
+risk = "medium"
+match_subcommand = ["run", "rm", "rmi", "stop", "kill", "restart", "prune", "build", "push", "system"]
+reason = "Mutating docker command requires human approval"
+
+# File content patterns scanned when args reference local files (-f FILE) or cwd *.tf files on apply/plan
+[[content_rules]]
+id = "deny-open-ssh-cidr"
+tool = "terraform"
+action = "deny"
+risk = "critical"
+pattern = "0.0.0.0/0"
+reason = "Public CIDR 0.0.0.0/0 detected in Terraform configuration"
+suggested_fix = "Restrict cidr_blocks to a corporate VPN CIDR or security group reference."
+
+[[content_rules]]
+id = "deny-k8s-privileged-container"
+tool = "kubectl"
+action = "deny"
+risk = "critical"
+pattern = "privileged: true"
+reason = "Privileged Kubernetes container detected in manifest"
+suggested_fix = "Set securityContext.privileged: false and drop unnecessary capabilities."

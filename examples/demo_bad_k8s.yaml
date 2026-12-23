@@ -1,0 +1,26 @@
+# Deliberately unsafe demo manifest: privileged container.
+# Feeds tfguard-mcp content rule `deny-k8s-privileged-container`
+# (pattern: "privileged: true"). Safe to evaluate with:
+#   tfguard-mcp check --tool kubectl -- apply -f examples/demo_bad_k8s.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-privileged
+  labels:
+    app: demo-privileged
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: demo-privileged
+  template:
+    metadata:
+      labels:
+        app: demo-privileged
+    spec:
+      containers:
+        - name: demo
+          image: nginx:1.27
+          securityContext:
+            privileged: true
+            readOnlyRootFilesystem: false

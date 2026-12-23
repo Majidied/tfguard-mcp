@@ -1,0 +1,24 @@
+[package]
+name = "tfguard-mcp"
+version = "0.1.0"
+edition = "2024"
+description = "Safe MCP gateway for kubectl, terraform, and docker with policy checks, approvals, snapshots, and hash-chained audit logs"
+license = "MIT"
+repository = "https://github.com/Majidied/tfguard-mcp"
+keywords = ["mcp", "terraform", "kubernetes", "docker", "security"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+anyhow = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+hex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tokio = { version = "1.45", features = ["rt-multi-thread", "macros", "io-std", "io-util", "process", "time", "sync"] }
+toml = "0.8"
+uuid = { version = "1.10", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tempfile = "3.14"
