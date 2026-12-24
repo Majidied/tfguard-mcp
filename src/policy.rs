@@ -164,6 +164,13 @@ impl PolicyEngine {
                 ),
                 _ => false,
             },
+            ToolKind::Helm => matches!(
+                *first,
+                "list" | "status" | "get" | "history" | "template" | "show" | "lint" | "search"
+            ),
+            // Only `build` is read-only; everything else (cfg subcommands,
+            // create) can rewrite files or state and stays a mutation.
+            ToolKind::Kustomize => *first == "build",
         }
     }
 
@@ -344,6 +351,39 @@ impl PolicyEngine {
                         referenced = req.args.get(index + 1).map(String::as_str);
                         index += 1;
                     } else if let Some(rest) = arg.strip_prefix("--filename=") {
+                        referenced = Some(rest);
+                    } else if arg.starts_with("-f") && arg.len() > 2 && !arg.starts_with("--") {
+                        referenced = Some(&arg[2..]);
+                    }
+                    if let Some(file) = referenced {
+                        // Skip stdin and URLs; they are not local files to inspect.
+                        if file != "-"
+                            && !file.starts_with("http://")
+                            && !file.starts_with("https://")
+                        {
+                            let path = if file.starts_with('/') {
+                                PathBuf::from(file)
+                            } else {
+                                cwd.join(file)
+                            };
+                            files.push(path);
+                        }
+                    }
+                    index += 1;
+                }
+                files
+            }
+            ToolKind::Helm => {
+                // Content rules may scan values files referenced by install/upgrade.
+                let mut files = Vec::new();
+                let mut index = 0;
+                while index < req.args.len() {
+                    let arg = &req.args[index];
+                    let mut referenced: Option<&str> = None;
+                    if arg == "-f" || arg == "--values" {
+                        referenced = req.args.get(index + 1).map(String::as_str);
+                        index += 1;
+                    } else if let Some(rest) = arg.strip_prefix("--values=") {
                         referenced = Some(rest);
                     } else if arg.starts_with("-f") && arg.len() > 2 && !arg.starts_with("--") {
                         referenced = Some(&arg[2..]);
@@ -627,5 +667,126 @@ mod tests {
         let mutate = engine.evaluate(&req(ToolKind::Terraform, &["apply"]), tmp.path());
         assert_eq!(mutate.action, PolicyAction::Deny);
         assert!(mutate.rule_ids.contains(&"mode-read-only-only".to_string()));
+    }
+
+    #[test]
+    fn helm_readonly_commands_allowed() {
+        let engine = default_engine();
+        let tmp = tempfile::tempdir().unwrap();
+        for args in [
+            vec!["list"],
+            vec!["status", "my-release"],
+            vec!["get", "values", "my-release"],
+            vec!["history", "my-release"],
+            vec!["template", "my-release", "./chart"],
+            vec!["show", "values", "./chart"],
+            vec!["lint", "./chart"],
+            vec!["search", "repo", "nginx"],
+        ] {
+            let decision = engine.evaluate(&req(ToolKind::Helm, &args), tmp.path());
+            assert_eq!(
+                decision.action,
+                PolicyAction::Allow,
+                "helm {} must be allowed",
+                args.join(" ")
+            );
+            assert!(decision.read_only, "helm {} must be read-only", args.join(" "));
+        }
+    }
+
+    #[test]
+    fn helm_install_and_upgrade_require_approval() {
+        let engine = default_engine();
+        let tmp = tempfile::tempdir().unwrap();
+        for args in [
+            vec!["install", "my-release", "./chart"],
+            vec!["upgrade", "--install", "my-release", "./chart"],
+        ] {
+            let decision = engine.evaluate(&req(ToolKind::Helm, &args), tmp.path());
+            assert_eq!(decision.action, PolicyAction::RequireApproval);
+            assert_eq!(decision.risk, RiskLevel::High);
+            assert!(decision.rule_ids.contains(&"approve-helm-install".to_string()));
+            assert!(!decision.read_only);
+        }
+    }
+
+    #[test]
+    fn helm_uninstall_denied() {
+        let engine = default_engine();
+        let tmp = tempfile::tempdir().unwrap();
+        let decision = engine.evaluate(
+            &req(ToolKind::Helm, &["uninstall", "my-release"]),
+            tmp.path(),
+        );
+        assert_eq!(decision.action, PolicyAction::Deny);
+        assert_eq!(decision.risk, RiskLevel::Critical);
+        assert!(decision.rule_ids.contains(&"deny-helm-uninstall".to_string()));
+    }
+
+    #[test]
+    fn helm_unknown_mutation_defaults_to_deny() {
+        let engine = default_engine();
+        let tmp = tempfile::tempdir().unwrap();
+        // `helm repo add` mutates local helm config; no rule covers it.
+        let decision = engine.evaluate(
+            &req(ToolKind::Helm, &["repo", "add", "bitnami", "https://charts.bitnami.com/bitnami"]),
+            tmp.path(),
+        );
+        assert_eq!(decision.action, PolicyAction::Deny);
+        assert_eq!(decision.risk, RiskLevel::Critical);
+        assert!(
+            decision
+                .rule_ids
+                .contains(&"default-deny-unknown-mutation".to_string())
+        );
+    }
+
+    #[test]
+    fn helm_values_file_unreadable_denied() {
+        let engine = default_engine();
+        let tmp = tempfile::tempdir().unwrap();
+        // Fail closed: referenced values file cannot be inspected.
+        let decision = engine.evaluate(
+            &req(ToolKind::Helm, &["install", "my-release", "./chart", "-f", "missing.yaml"]),
+            tmp.path(),
+        );
+        assert_eq!(decision.action, PolicyAction::Deny);
+        assert!(decision.rule_ids.contains(&"content-file-unreadable".to_string()));
+    }
+
+    #[test]
+    fn kustomize_build_allowed_readonly() {
+        let engine = default_engine();
+        let tmp = tempfile::tempdir().unwrap();
+        let decision = engine.evaluate(
+            &req(ToolKind::Kustomize, &["build", "./overlays/prod"]),
+            tmp.path(),
+        );
+        assert_eq!(decision.action, PolicyAction::Allow);
+        assert_eq!(decision.risk, RiskLevel::Low);
+        assert!(decision.read_only);
+        assert!(decision.rule_ids.contains(&"allow-kustomize-build".to_string()));
+        assert!(PolicyEngine::classify_read_only(
+            ToolKind::Kustomize,
+            &args(&["build", "./overlays/prod"])
+        ));
+    }
+
+    #[test]
+    fn kustomize_cfg_defaults_to_deny() {
+        let engine = default_engine();
+        let tmp = tempfile::tempdir().unwrap();
+        // `kustomize cfg` subcommands can rewrite files; no rule covers them.
+        let decision = engine.evaluate(
+            &req(ToolKind::Kustomize, &["cfg", "sort", "./base"]),
+            tmp.path(),
+        );
+        assert_eq!(decision.action, PolicyAction::Deny);
+        assert_eq!(decision.risk, RiskLevel::Critical);
+        assert!(
+            decision
+                .rule_ids
+                .contains(&"default-deny-unknown-mutation".to_string())
+        );
     }
 }

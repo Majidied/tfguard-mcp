@@ -2,7 +2,7 @@
 name = "tfguard-mcp"
 version = "0.1.0"
 edition = "2024"
-description = "Safe MCP gateway for kubectl, terraform, and docker with policy checks, approvals, snapshots, and hash-chained audit logs"
+description = "Safe MCP gateway for kubectl, terraform, docker, helm, and kustomize with policy checks, approvals, snapshots, and hash-chained audit logs"
 license = "MIT"
 repository = "https://github.com/Majidied/tfguard-mcp"
 keywords = ["mcp", "terraform", "kubernetes", "docker", "security"]
@@ -13,6 +13,7 @@ anyhow = "1.0"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive"] }
 hex = "0.4"
+prometheus-client = "0.26.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"

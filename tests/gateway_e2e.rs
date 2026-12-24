@@ -12,18 +12,27 @@ use tfguard_mcp::audit::AuditLog;
 use tfguard_mcp::config::Config;
 use tfguard_mcp::executors::{MockOutcome, Runner};
 use tfguard_mcp::mcp::Gateway;
+use tfguard_mcp::metrics::Metrics;
 use tfguard_mcp::types::ApprovalStatus;
 
-/// Gateway plus the knobs tests need: temp dir, config, and the shared mock
-/// outcome queue (its length doubles as the mock call counter).
+/// Gateway plus the knobs tests need: temp dir, config, shared mock outcome
+/// queue (its length doubles as the mock call counter), and the metrics
+/// registry the gateway increments.
 struct Harness {
     tmp: tempfile::TempDir,
     config: Config,
     queue: Arc<Mutex<VecDeque<MockOutcome>>>,
+    metrics: Metrics,
     gateway: Gateway,
 }
 
 fn harness(outcomes: Vec<MockOutcome>) -> Harness {
+    harness_with(outcomes, Config::default())
+}
+
+/// Like [`harness`] but layered on top of a `Config` override (used to flip
+/// opt-in knobs such as `auto_rollback` while keeping the temp-dir plumbing).
+fn harness_with(outcomes: Vec<MockOutcome>, overrides: Config) -> Harness {
     let tmp = tempfile::tempdir().unwrap();
     let policy_path = tmp.path().join("policy.toml");
     std::fs::copy("policies/default.toml", &policy_path).expect("copy default policy");
@@ -31,14 +40,18 @@ fn harness(outcomes: Vec<MockOutcome>) -> Harness {
         policy_path,
         state_dir: tmp.path().join("state"),
         allowed_cwds: vec![tmp.path().to_path_buf()],
-        ..Config::default()
+        ..overrides
     };
     let queue: Arc<Mutex<VecDeque<MockOutcome>>> = Arc::new(Mutex::new(outcomes.into()));
-    let gateway = Gateway::new(config.clone(), Runner::Mock(Arc::clone(&queue))).unwrap();
+    let metrics = Metrics::default();
+    let gateway =
+        Gateway::with_metrics(config.clone(), Runner::Mock(Arc::clone(&queue)), metrics.clone())
+            .unwrap();
     Harness {
         tmp,
         config,
         queue,
+        metrics,
         gateway,
     }
 }
@@ -64,6 +77,14 @@ fn outcome(stdout: &str) -> MockOutcome {
         stdout: stdout.to_string(),
         stderr: String::new(),
         exit_code: 0,
+    }
+}
+
+fn failing_outcome(stderr: &str) -> MockOutcome {
+    MockOutcome {
+        stdout: String::new(),
+        stderr: stderr.to_string(),
+        exit_code: 1,
     }
 }
 
@@ -258,6 +279,140 @@ async fn e2e_file_snapshot_captured_before_apply() {
 }
 
 #[tokio::test]
+async fn e2e_auto_rollback_restores_file_after_failed_kubectl_apply() {
+    let config = Config {
+        auto_rollback: true,
+        ..Config::default()
+    };
+    let h = harness_with(vec![failing_outcome("error: unable to apply manifest")], config);
+
+    let deploy = h.cwd().join("deploy.yaml");
+    let original = b"kind: ConfigMap\nmetadata:\n  name: app\n".to_vec();
+    std::fs::write(&deploy, &original).unwrap();
+
+    // 1. Mutation queues an approval.
+    let first = exec(
+        &h.gateway,
+        exec_args("kubectl", &["apply", "-f", "deploy.yaml"], h.cwd()),
+    )
+    .await;
+    assert_eq!(first["status"], "pending_approval");
+    let id = first["approval_id"]
+        .as_str()
+        .expect("approval_id")
+        .to_string();
+    approve(&h, &id).await;
+
+    // 2. Approved run fails (exit 1): auto-rollback must fire and restore the
+    //    pre-execution snapshot of the manifest. The mock runner cannot mutate
+    //    the file mid-run, so this verifies the wiring (trigger, payload,
+    //    audit); byte-level restore correctness is covered by the
+    //    snapshot.rs roundtrip test.
+    let mut approved_req = exec_args("kubectl", &["apply", "-f", "deploy.yaml"], h.cwd());
+    approved_req["approval_id"] = json!(id);
+    let payload = exec(&h.gateway, approved_req).await;
+
+    assert_eq!(payload["status"], "executed");
+    assert_eq!(payload["exit_code"], 1);
+    assert_eq!(payload["auto_rollback"]["status"], "restored");
+    assert!(
+        payload["auto_rollback"]["restore_target"]
+            .as_str()
+            .unwrap()
+            .ends_with("deploy.yaml"),
+        "restore target must be the applied manifest"
+    );
+    assert_eq!(
+        std::fs::read(&deploy).unwrap(),
+        original,
+        "manifest must hold the snapshot bytes after rollback"
+    );
+
+    let report = h.verify_audit();
+    assert!(report.valid, "audit chain invalid: {:?}", report.reason);
+    // approval_requested + auto_rollback + executed
+    assert_eq!(report.entries, 3);
+}
+
+#[tokio::test]
+async fn e2e_auto_rollback_never_touches_terraform() {
+    let config = Config {
+        auto_rollback: true,
+        ..Config::default()
+    };
+    let h = harness_with(vec![failing_outcome("Error: state lock conflict")], config);
+
+    let tfstate = h.cwd().join("terraform.tfstate");
+    std::fs::write(&tfstate, b"{\"version\": 4}").unwrap();
+
+    let first = exec(&h.gateway, exec_args("terraform", &["apply"], h.cwd())).await;
+    assert_eq!(first["status"], "pending_approval");
+    let id = first["approval_id"]
+        .as_str()
+        .expect("approval_id")
+        .to_string();
+    approve(&h, &id).await;
+
+    let broken = b"{\"version\": 4, \"corrupted\": true}".to_vec();
+    std::fs::write(&tfstate, &broken).unwrap();
+
+    let mut approved_req = exec_args("terraform", &["apply"], h.cwd());
+    approved_req["approval_id"] = json!(id);
+    let payload = exec(&h.gateway, approved_req).await;
+
+    assert_eq!(payload["status"], "executed");
+    assert_eq!(payload["exit_code"], 1);
+    assert!(
+        payload.get("auto_rollback").is_none(),
+        "terraform must never auto-rollback (state drift risk)"
+    );
+    assert_eq!(
+        std::fs::read(&tfstate).unwrap(),
+        broken,
+        "terraform state must not be restored"
+    );
+}
+
+#[tokio::test]
+async fn e2e_auto_rollback_off_by_default() {
+    let h = harness(vec![failing_outcome("error: unable to apply manifest")]);
+
+    let deploy = h.cwd().join("deploy.yaml");
+    std::fs::write(&deploy, b"kind: ConfigMap\n").unwrap();
+
+    let first = exec(
+        &h.gateway,
+        exec_args("kubectl", &["apply", "-f", "deploy.yaml"], h.cwd()),
+    )
+    .await;
+    assert_eq!(first["status"], "pending_approval");
+    let id = first["approval_id"]
+        .as_str()
+        .expect("approval_id")
+        .to_string();
+    approve(&h, &id).await;
+
+    let broken = b"kind: ConfigMap\nmetadata:\n  name: BROKEN\n".to_vec();
+    std::fs::write(&deploy, &broken).unwrap();
+
+    let mut approved_req = exec_args("kubectl", &["apply", "-f", "deploy.yaml"], h.cwd());
+    approved_req["approval_id"] = json!(id);
+    let payload = exec(&h.gateway, approved_req).await;
+
+    assert_eq!(payload["status"], "executed");
+    assert_eq!(payload["exit_code"], 1);
+    assert!(
+        payload.get("auto_rollback").is_none(),
+        "auto-rollback must stay off unless opted in"
+    );
+    assert_eq!(
+        std::fs::read(&deploy).unwrap(),
+        broken,
+        "file must stay as the failed apply left it"
+    );
+}
+
+#[tokio::test]
 async fn e2e_mcp_stdio_jsonrpc_sequence() {
     let h = harness(vec![]);
 
@@ -315,4 +470,142 @@ async fn e2e_mcp_stdio_jsonrpc_sequence() {
     assert_eq!(payload["read_only"], true);
     assert_eq!(payload["decision"]["action"], "allow");
     assert_eq!(h.queued(), 0, "infra_check must not run anything");
+}
+
+#[tokio::test]
+async fn e2e_helm_install_requires_approval_then_executes() {
+    let h = harness(vec![outcome("NAME: my-release\nSTATUS: deployed\n")]);
+
+    // 1. helm install queues an approval instead of running.
+    let first = exec(
+        &h.gateway,
+        exec_args("helm", &["install", "my-release", "./chart"], h.cwd()),
+    )
+    .await;
+    assert_eq!(first["status"], "pending_approval");
+    assert_eq!(first["risk"], "high");
+    assert!(
+        first["decision"]["rule_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|id| id == "approve-helm-install")
+    );
+    assert_eq!(h.queued(), 1, "runner untouched while pending");
+
+    // 2. Human approves, then the same command runs exactly once.
+    let id = first["approval_id"].as_str().expect("approval_id").to_string();
+    assert_eq!(approve(&h, &id).await, ApprovalStatus::Approved);
+    let mut approved_req = exec_args("helm", &["install", "my-release", "./chart"], h.cwd());
+    approved_req["approval_id"] = json!(id);
+    let second = exec(&h.gateway, approved_req).await;
+    assert_eq!(second["status"], "executed");
+    assert_eq!(h.queued(), 0, "mock must have been called exactly once");
+
+    let report = h.verify_audit();
+    assert!(report.valid, "audit chain invalid: {:?}", report.reason);
+}
+
+#[tokio::test]
+async fn e2e_helm_uninstall_denied_never_runs_runner() {
+    let h = harness(vec![outcome("this must never run")]);
+
+    let payload = exec(
+        &h.gateway,
+        exec_args("helm", &["uninstall", "my-release"], h.cwd()),
+    )
+    .await;
+    assert_eq!(payload["status"], "denied");
+    assert_eq!(payload["risk"], "critical");
+    assert!(
+        payload["decision"]["rule_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|id| id == "deny-helm-uninstall")
+    );
+    assert_eq!(h.queued(), 1, "runner must never be reached for denied commands");
+}
+
+#[tokio::test]
+async fn e2e_kustomize_build_executes_readonly() {
+    let h = harness(vec![outcome("apiVersion: v1\nkind: ConfigMap\n")]);
+
+    let payload = exec(
+        &h.gateway,
+        exec_args("kustomize", &["build", "./overlays/prod"], h.cwd()),
+    )
+    .await;
+    assert_eq!(payload["status"], "executed");
+    assert_eq!(payload["risk"], "low");
+    assert_eq!(payload["exit_code"], 0);
+    assert_eq!(h.queued(), 0, "read-only command runs without approval");
+
+    let report = h.verify_audit();
+    assert!(report.valid, "audit chain invalid: {:?}", report.reason);
+    assert_eq!(report.entries, 1);
+}
+
+#[tokio::test]
+async fn e2e_gateway_metrics_track_exec_denial_and_approvals() {
+    let h = harness(vec![
+        outcome("NAME   READY   STATUS\nnginx  1/1     Running\n"),
+        outcome("this must never run"),
+        outcome("Apply complete!"),
+    ]);
+
+    // Read-only exec: success counter + duration observation.
+    let payload = exec(&h.gateway, exec_args("kubectl", &["get", "pods"], h.cwd())).await;
+    assert_eq!(payload["status"], "executed");
+
+    // Denied mutation: denial counter with tool + verb labels.
+    let payload = exec(
+        &h.gateway,
+        exec_args("terraform", &["destroy"], h.cwd()),
+    )
+    .await;
+    assert_eq!(payload["status"], "denied");
+
+    // Approved mutation: approval requested + consumed counters.
+    let tfstate = h.cwd().join("terraform.tfstate");
+    std::fs::write(&tfstate, b"{\"version\": 4}").unwrap();
+    let first = exec(&h.gateway, exec_args("terraform", &["apply"], h.cwd())).await;
+    assert_eq!(first["status"], "pending_approval");
+    let id = first["approval_id"]
+        .as_str()
+        .expect("approval_id")
+        .to_string();
+    approve(&h, &id).await;
+    let mut approved_req = exec_args("terraform", &["apply"], h.cwd());
+    approved_req["approval_id"] = json!(id);
+    let payload = exec(&h.gateway, approved_req).await;
+    assert_eq!(payload["status"], "executed");
+
+    let body = h.metrics.render();
+    // Labels are encoded in insertion order (tool first).
+    assert!(
+        body.contains("tfguard_exec_total{tool=\"kubectl\",outcome=\"success\"} 1"),
+        "{body}"
+    );
+    assert!(
+        body.contains("tfguard_exec_total{tool=\"terraform\",outcome=\"success\"} 1"),
+        "{body}"
+    );
+    assert!(
+        body.contains("tfguard_denied_total{tool=\"terraform\",verb=\"destroy\"} 1"),
+        "{body}"
+    );
+    assert!(
+        body.contains("tfguard_approvals_requested_total 1"),
+        "{body}"
+    );
+    assert!(
+        body.contains("tfguard_approvals_consumed_total 1"),
+        "{body}"
+    );
+    assert!(
+        body.contains("tfguard_snapshot_saves_total{kind=\"file\"} 1"),
+        "{body}"
+    );
+    assert!(body.contains("tfguard_exec_duration_seconds_count{tool=\"kubectl\"} 1"), "{body}");
 }

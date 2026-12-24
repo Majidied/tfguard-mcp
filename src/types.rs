@@ -20,6 +20,8 @@ pub enum ToolKind {
     Kubectl,
     Terraform,
     Docker,
+    Helm,
+    Kustomize,
 }
 
 impl ToolKind {
@@ -28,7 +30,11 @@ impl ToolKind {
             "kubectl" => Ok(Self::Kubectl),
             "terraform" => Ok(Self::Terraform),
             "docker" => Ok(Self::Docker),
-            other => bail!("unknown tool '{other}': expected kubectl, terraform, or docker"),
+            "helm" => Ok(Self::Helm),
+            "kustomize" => Ok(Self::Kustomize),
+            other => bail!(
+                "unknown tool '{other}': expected kubectl, terraform, docker, helm, or kustomize"
+            ),
         }
     }
 
@@ -37,6 +43,8 @@ impl ToolKind {
             Self::Kubectl => "kubectl",
             Self::Terraform => "terraform",
             Self::Docker => "docker",
+            Self::Helm => "helm",
+            Self::Kustomize => "kustomize",
         }
     }
 }
@@ -162,12 +170,16 @@ mod tests {
         assert_eq!(ToolKind::parse("kubectl").unwrap(), ToolKind::Kubectl);
         assert_eq!(ToolKind::parse("terraform").unwrap(), ToolKind::Terraform);
         assert_eq!(ToolKind::parse("docker").unwrap(), ToolKind::Docker);
-        assert!(ToolKind::parse("helm").is_err());
+        assert_eq!(ToolKind::parse("helm").unwrap(), ToolKind::Helm);
+        assert_eq!(ToolKind::parse("kustomize").unwrap(), ToolKind::Kustomize);
         assert!(ToolKind::parse("").is_err());
         assert!(ToolKind::parse("KUBECTL").is_err());
+        assert!(ToolKind::parse("Helm").is_err());
         assert_eq!(ToolKind::Kubectl.as_str(), "kubectl");
         assert_eq!(ToolKind::Terraform.as_str(), "terraform");
         assert_eq!(ToolKind::Docker.as_str(), "docker");
+        assert_eq!(ToolKind::Helm.as_str(), "helm");
+        assert_eq!(ToolKind::Kustomize.as_str(), "kustomize");
     }
 
     #[test]

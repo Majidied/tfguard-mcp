@@ -1,6 +1,6 @@
 # tfguard-mcp Plan
 
-Build order for the gateway, phase by phase. Each phase lands one module (or one surface), with its own tests, and is only done when its verify command passes. All twelve phases are complete; the suite stands at 43 unit tests plus 6 end-to-end gateway tests.
+Build order for the gateway, phase by phase. Each phase lands one module (or one surface), with its own tests, and is only done when its verify command passes. All sixteen phases are complete; the suite stands at 56 unit tests plus 13 end-to-end gateway tests.
 
 | # | Phase | Scope | Verify | Status |
 |---|-------|-------|--------|--------|
@@ -16,13 +16,17 @@ Build order for the gateway, phase by phase. Each phase lands one module (or one
 | 10 | CLI | `src/main.rs`: clap subcommands, exit codes | `cargo build --release` | done |
 | 11 | E2E tests | `tests/gateway_e2e.rs`: mock runner, temp state dirs | `cargo test` | done |
 | 12 | Docs and demo | `README.md`, `examples/` | `cargo run -- doctor` | done |
+| 13 | Tool expansion | `helm` + `kustomize` allowlist, read-only verbs, helm values content scan, 3 policy rules, doctor warnings | `cargo test policy` | done |
+| 14 | Remote snapshots + auto-rollback | `snapshot_remote_dir` mirroring (best effort), opt-in restore after failed `kubectl apply -f` | `cargo test e2e_auto_rollback` | done |
+| 15 | Metrics | `src/metrics.rs`: 7 families, opt-in `--metrics-addr` HTTP scrape, stdout stays JSON-exclusive | `cargo test metrics` | done |
+| 16 | Docs sync | README, SPEC, PLAN updated for phases 13–15 | `cargo run -- doctor` | done |
 
-Ordering rationale: types and config come first because everything else depends on them; audit and policy next, since the gates need them; approval and snapshot before the executor wiring; the MCP server last among the library pieces because it composes all of the above; CLI, tests, and docs on top.
+Ordering rationale: types and config come first because everything else depends on them; audit and policy next, since the gates need them; approval and snapshot before the executor wiring; the MCP server last among the library pieces because it composes all of the above; CLI, tests, and docs on top. Phases 13–16 extend the gateway outward only after the core was locked down: new tools reuse the existing policy engine, mirroring stays best-effort so the rollback path never depends on the network, and metrics wrap the existing gates without changing their semantics.
 
 ## Re-verify
 
 ```bash
 cargo clippy --all-targets -- -D warnings   # must stay warning-free
-cargo test --all-targets                    # 43 unit + 6 e2e, all passing
+cargo test --all-targets                    # 56 unit + 13 e2e, all passing
 cargo run -- doctor                         # binaries, policy syntax, state dir, audit chain
 ```

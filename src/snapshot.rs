@@ -12,11 +12,24 @@ use crate::types::{SnapshotMeta, ToolKind, is_safe_id};
 /// plus `<id>.json` metadata, all mode 0600 on Unix.
 pub struct SnapshotStore {
     dir: PathBuf,
+    /// Optional second location every snapshot is mirrored to (e.g. an NFS
+    /// mount). Write-only: the local store stays the rollback source.
+    remote_dir: Option<PathBuf>,
 }
 
 impl SnapshotStore {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        Self {
+            dir,
+            remote_dir: None,
+        }
+    }
+
+    /// Like [`SnapshotStore::new`] but also mirrors every saved snapshot to
+    /// `remote_dir` on a best-effort basis: failures are logged to stderr and
+    /// never propagate, so an unreachable remote can never block execution.
+    pub fn with_remote(dir: PathBuf, remote_dir: Option<PathBuf>) -> Self {
+        Self { dir, remote_dir }
     }
 
     pub fn dir(&self) -> &Path {
@@ -57,6 +70,55 @@ impl SnapshotStore {
             serde_json::to_vec_pretty(meta).context("failed to serialize snapshot metadata")?;
         let meta_path = self.dir.join(format!("{}.json", meta.id));
         self.write_private(&meta_path, &bytes)
+    }
+
+    /// Copies the backup file and metadata JSON of a saved snapshot to the
+    /// remote dir. Best effort: logs failures to stderr, never returns `Err`.
+    fn mirror_to_remote(&self, meta: &SnapshotMeta) {
+        let Some(remote) = &self.remote_dir else {
+            return;
+        };
+        if let Err(err) = self.mirror_files(meta, remote) {
+            eprintln!(
+                "tfguard-mcp: snapshot mirror to {} skipped (best effort): {err:#}",
+                remote.display()
+            );
+        }
+    }
+
+    fn mirror_files(&self, meta: &SnapshotMeta, remote: &Path) -> Result<()> {
+        fs::create_dir_all(remote)
+            .with_context(|| format!("failed to create remote snapshot dir {}", remote.display()))?;
+        let sources = [
+            meta.backup_file.clone(),
+            self.dir.join(format!("{}.json", meta.id)),
+        ];
+        for src in sources {
+            let name = src
+                .file_name()
+                .with_context(|| format!("snapshot file {} has no name", src.display()))?;
+            let dst = remote.join(name);
+            if src == dst {
+                // Remote resolves to the local dir (rejected by config
+                // validation, but never truncate a file onto itself).
+                continue;
+            }
+            fs::copy(&src, &dst)
+                .with_context(|| format!("failed to mirror {} to {}", src.display(), dst.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&dst, fs::Permissions::from_mode(0o600)).with_context(
+                    || {
+                        format!(
+                            "failed to set 0600 permissions on {}",
+                            dst.display()
+                        )
+                    },
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Copies `target_file` bytes to `<id>.bak` and stores metadata.
@@ -100,6 +162,7 @@ impl SnapshotStore {
             backup_file,
         };
         self.write_meta(&meta)?;
+        self.mirror_to_remote(&meta);
         Ok(meta)
     }
 
@@ -127,6 +190,7 @@ impl SnapshotStore {
             backup_file,
         };
         self.write_meta(&meta)?;
+        self.mirror_to_remote(&meta);
         Ok(meta)
     }
 
@@ -280,6 +344,65 @@ mod tests {
             assert_eq!(bak_mode & 0o777, 0o600);
             assert_eq!(json_mode & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn mirror_copies_backup_and_meta_to_remote_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("snapshots");
+        let remote = tmp.path().join("remote");
+        let store = SnapshotStore::with_remote(dir.clone(), Some(remote.clone()));
+        let target = tmp.path().join("manifest.yaml");
+        fs::write(&target, "kind: ConfigMap\n").unwrap();
+
+        let meta = store
+            .save_file_backup(ToolKind::Kubectl, &target, "mirror test")
+            .unwrap();
+
+        let backup_name = meta.backup_file.file_name().unwrap();
+        assert!(dir.join(backup_name).is_file(), "local backup stays");
+        assert!(remote.join(backup_name).is_file(), "remote backup mirrored");
+        assert!(
+            remote.join(format!("{}.json", meta.id)).is_file(),
+            "remote metadata mirrored"
+        );
+        // k8s yaml snapshots mirror too.
+        let yaml_target = tmp.path().join("other.yaml");
+        let yaml_meta = store
+            .save_k8s_yaml("yaml mirror", &yaml_target, "kind: Pod\n")
+            .unwrap();
+        let yaml_name = yaml_meta.backup_file.file_name().unwrap();
+        assert!(remote.join(yaml_name).is_file());
+        assert!(remote.join(format!("{}.json", yaml_meta.id)).is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(remote.join(backup_name))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "mirror keeps 0600");
+        }
+    }
+
+    #[test]
+    fn mirror_failure_never_blocks_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("snapshots");
+        // Remote sits *under a regular file*: create_dir_all must fail, but
+        // the local save still succeeds (best effort).
+        let blocker = tmp.path().join("blocker");
+        fs::write(&blocker, "not a directory").unwrap();
+        let store = SnapshotStore::with_remote(dir.clone(), Some(blocker.join("remote")));
+        let target = tmp.path().join("manifest.yaml");
+        fs::write(&target, "kind: ConfigMap\n").unwrap();
+
+        let meta = store
+            .save_file_backup(ToolKind::Kubectl, &target, "mirror fails")
+            .unwrap();
+        assert!(dir.join(format!("{}.json", meta.id)).is_file());
+        assert!(meta.backup_file.is_file());
     }
 
     #[test]

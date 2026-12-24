@@ -2,6 +2,7 @@
 //!
 //! Structured outputs go to stdout as JSON; diagnostics and errors go to stderr.
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -14,6 +15,7 @@ use tfguard_mcp::audit::AuditLog;
 use tfguard_mcp::config::load_config;
 use tfguard_mcp::executors::Runner;
 use tfguard_mcp::mcp::Gateway;
+use tfguard_mcp::metrics::Metrics;
 use tfguard_mcp::policy::PolicyEngine;
 use tfguard_mcp::snapshot::SnapshotStore;
 use tfguard_mcp::types::{AuditEvent, PolicyAction, RiskLevel, ToolKind, ToolRequest};
@@ -22,7 +24,7 @@ use tfguard_mcp::types::{AuditEvent, PolicyAction, RiskLevel, ToolKind, ToolRequ
 #[command(
     name = "tfguard-mcp",
     version,
-    about = "Safe MCP gateway for kubectl, terraform, and docker",
+    about = "Safe MCP gateway for kubectl, terraform, docker, helm, and kustomize",
     propagate_version = true
 )]
 struct Cli {
@@ -37,12 +39,17 @@ enum Command {
         /// Config file path (default: TFGUARD_CONFIG or ~/.config/tfguard-mcp/config.toml).
         #[arg(long, value_name = "PATH")]
         config: Option<PathBuf>,
+        /// Opt-in Prometheus scrape endpoint (e.g. 127.0.0.1:9189). stdout
+        /// stays JSON-RPC exclusive, so metrics are served over HTTP only when
+        /// this flag is set.
+        #[arg(long, value_name = "ADDR")]
+        metrics_addr: Option<String>,
     },
     /// Dry-run policy + risk classification for a tool command.
     ///
     /// Exit code: 0 = allow, 1 = require approval, 2 = deny.
     Check {
-        /// Tool to evaluate: kubectl, terraform, or docker.
+        /// Tool to evaluate: kubectl, terraform, docker, helm, or kustomize.
         #[arg(long, value_name = "TOOL")]
         tool: String,
         /// Working directory for the command.
@@ -112,7 +119,10 @@ enum Command {
 async fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
-        Command::Mcp { config } => cmd_mcp(config.as_deref()).await,
+        Command::Mcp {
+            config,
+            metrics_addr,
+        } => cmd_mcp(config.as_deref(), metrics_addr.as_deref()).await,
         Command::Check {
             tool,
             cwd,
@@ -137,9 +147,24 @@ async fn main() {
     }
 }
 
-async fn cmd_mcp(config_path: Option<&Path>) -> Result<()> {
+async fn cmd_mcp(config_path: Option<&Path>, metrics_addr: Option<&str>) -> Result<()> {
     let config = load_config(config_path)?;
-    let gateway = Gateway::new(config, Runner::Real)?;
+    let metrics = Metrics::new();
+    if let Some(addr) = metrics_addr {
+        let addr: SocketAddr = addr
+            .parse()
+            .with_context(|| format!("invalid --metrics-addr '{addr}' (expected IP:PORT)"))?;
+        let server_metrics = metrics.clone();
+        std::thread::Builder::new()
+            .name("metrics-http".to_string())
+            .spawn(move || {
+                if let Err(err) = tfguard_mcp::metrics::serve(server_metrics, addr) {
+                    eprintln!("tfguard-mcp: metrics server stopped: {err}");
+                }
+            })
+            .context("failed to spawn metrics server thread")?;
+    }
+    let gateway = Gateway::with_metrics(config, Runner::Real, metrics)?;
     gateway.serve_stdio().await
 }
 
@@ -325,6 +350,16 @@ fn cmd_doctor(config_path: Option<&Path>) -> Result<()> {
         }
     }
 
+    // helm and kustomize are allowlisted but optional: warn, never fail.
+    for tool in ["helm", "kustomize"] {
+        match find_binary(tool) {
+            Some(path) => println!("  [ok]      {tool:<10} -> {}", path.display()),
+            None => println!(
+                "  [warn]    {tool:<10} -> not found in PATH (optional, allowlisted when present)"
+            ),
+        }
+    }
+
     match find_binary("opa") {
         Some(path) => println!("  [ok]      {:<10} -> {}", "opa", path.display()),
         None if config.opa_enabled => {
@@ -369,6 +404,23 @@ fn cmd_doctor(config_path: Option<&Path>) -> Result<()> {
                 config.state_dir.display()
             );
             failed = true;
+        }
+    }
+
+    // Remote snapshot mirroring is best effort: an unreachable remote degrades
+    // redundancy, it never blocks execution, so this only warns.
+    if !config.snapshot_remote_dir.as_os_str().is_empty() {
+        match check_state_dir_writable(&config.snapshot_remote_dir) {
+            Ok(()) => println!(
+                "  [ok]      {:<10} -> {}",
+                "snap remote",
+                config.snapshot_remote_dir.display()
+            ),
+            Err(err) => println!(
+                "  [warn]    {:<10} -> {}: {err:#}",
+                "snap remote",
+                config.snapshot_remote_dir.display()
+            ),
         }
     }
 

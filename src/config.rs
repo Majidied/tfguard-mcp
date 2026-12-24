@@ -44,6 +44,14 @@ pub struct Config {
     pub state_dir: PathBuf,
     pub opa_enabled: bool,
     pub allowed_cwds: Vec<PathBuf>,
+    /// Second location snapshot backups are mirrored to (NFS/mount). Empty
+    /// means disabled. Mirroring is best effort: failures are logged, never
+    /// block execution, and the local snapshot stays the rollback source.
+    pub snapshot_remote_dir: PathBuf,
+    /// Opt-in: restore the pre-execution snapshot automatically when a
+    /// `kubectl apply -f FILE` fails. Never applies to terraform (state
+    /// drift risk). Disabled by default.
+    pub auto_rollback: bool,
 }
 
 impl Default for Config {
@@ -58,11 +66,15 @@ impl Default for Config {
                 "kubectl".to_string(),
                 "terraform".to_string(),
                 "docker".to_string(),
+                "helm".to_string(),
+                "kustomize".to_string(),
             ],
             policy_path: PathBuf::from("policies/default.toml"),
             state_dir: expand_tilde(Path::new("~/.local/state/tfguard-mcp")),
             opa_enabled: false,
             allowed_cwds: Vec::new(),
+            snapshot_remote_dir: PathBuf::new(),
+            auto_rollback: false,
         }
     }
 }
@@ -82,8 +94,21 @@ impl Config {
             if tool.contains('/') || tool.contains('\\') || tool.contains("..") {
                 bail!("invalid allowed tool '{tool}': path separators and '..' are not allowed");
             }
-            if !matches!(tool.as_str(), "kubectl" | "terraform" | "docker") {
-                bail!("unsupported tool '{tool}': only kubectl, terraform, and docker are allowed");
+            if !matches!(
+                tool.as_str(),
+                "kubectl" | "terraform" | "docker" | "helm" | "kustomize"
+            ) {
+                bail!(
+                    "unsupported tool '{tool}': only kubectl, terraform, docker, helm, and kustomize are allowed"
+                );
+            }
+        }
+        if !self.snapshot_remote_dir.as_os_str().is_empty() {
+            if !self.snapshot_remote_dir.is_absolute() {
+                bail!("snapshot_remote_dir must be an absolute path");
+            }
+            if self.snapshot_remote_dir == self.snapshots_dir() {
+                bail!("snapshot_remote_dir must differ from the local snapshots directory");
             }
         }
         Ok(())
@@ -216,7 +241,7 @@ mod tests {
         assert_eq!(cfg.max_output_bytes, 65536);
         assert_eq!(
             cfg.allowed_tools,
-            vec!["kubectl", "terraform", "docker"]
+            vec!["kubectl", "terraform", "docker", "helm", "kustomize"]
                 .into_iter()
                 .map(String::from)
                 .collect::<Vec<_>>()
@@ -283,6 +308,8 @@ policy_path = "~/my-policies.toml"
 state_dir = "~/tfstate-dir"
 opa_enabled = true
 allowed_cwds = ["~/work", "/srv/app"]
+snapshot_remote_dir = "/mnt/nfs/tfguard-snapshots"
+auto_rollback = true
 "#,
         )
         .unwrap();
@@ -301,6 +328,11 @@ allowed_cwds = ["~/work", "/srv/app"]
             cfg.allowed_cwds,
             vec![tmp.path().join("work"), PathBuf::from("/srv/app")]
         );
+        assert_eq!(
+            cfg.snapshot_remote_dir,
+            PathBuf::from("/mnt/nfs/tfguard-snapshots")
+        );
+        assert!(cfg.auto_rollback);
         cfg.validate().unwrap();
 
         match prev_home {
@@ -344,6 +376,42 @@ allowed_cwds = ["~/work", "/srv/app"]
             ..Default::default()
         };
         assert!(cfg3.validate().is_err());
+    }
+
+    #[test]
+    fn snapshot_remote_dir_validation_rules() {
+        // An absolute dir distinct from the local snapshots dir is valid,
+        // with auto-rollback opt-in alongside it.
+        let cfg = Config {
+            snapshot_remote_dir: PathBuf::from("/mnt/nfs/tfguard-snapshots"),
+            auto_rollback: true,
+            ..Default::default()
+        };
+        cfg.validate().unwrap();
+
+        // Relative remote dirs are rejected (ambiguous mount semantics).
+        let cfg = Config {
+            snapshot_remote_dir: PathBuf::from("relative/mirror"),
+            ..Default::default()
+        };
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("absolute path"));
+
+        // Mirroring onto the local snapshots dir itself is rejected: the
+        // self-copy guard would silently no-op and mislead operators.
+        let base = Config::default();
+        let cfg = Config {
+            snapshot_remote_dir: base.snapshots_dir(),
+            ..base
+        };
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("must differ"));
+
+        // Empty (default) means mirroring disabled and always validates.
+        let cfg = Config::default();
+        assert!(cfg.snapshot_remote_dir.as_os_str().is_empty());
+        assert!(!cfg.auto_rollback);
+        cfg.validate().unwrap();
     }
 
     #[test]

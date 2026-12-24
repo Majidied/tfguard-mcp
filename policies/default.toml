@@ -58,6 +58,32 @@ risk = "medium"
 match_subcommand = ["run", "rm", "rmi", "stop", "kill", "restart", "prune", "build", "push", "system"]
 reason = "Mutating docker command requires human approval"
 
+[[rules]]
+id = "approve-helm-install"
+tool = "helm"
+action = "require_approval"
+risk = "high"
+match_subcommand = ["install", "upgrade"]
+reason = "Mutating helm command requires human approval"
+suggested_fix = "Run `helm template` or `helm diff` to review the rendered manifests first."
+
+[[rules]]
+id = "deny-helm-uninstall"
+tool = "helm"
+action = "deny"
+risk = "critical"
+match_subcommand = ["uninstall"]
+reason = "Uninstalling a helm release is blocked by default policy"
+suggested_fix = "Run `helm uninstall` manually after review, or use `helm rollback` to a known revision."
+
+[[rules]]
+id = "allow-kustomize-build"
+tool = "kustomize"
+action = "allow"
+risk = "low"
+match_subcommand = ["build"]
+reason = "kustomize build renders manifests to stdout without touching the cluster"
+
 # File content patterns scanned when args reference local files (-f FILE) or cwd *.tf files on apply/plan
 [[content_rules]]
 id = "deny-open-ssh-cidr"

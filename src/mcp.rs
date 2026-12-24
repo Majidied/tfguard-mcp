@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
@@ -11,9 +11,12 @@ use crate::approval::{ApprovalStore, prompt_tty_approval};
 use crate::audit::AuditLog;
 use crate::config::{ApprovalMode, Config, GatewayMode};
 use crate::executors::{Runner, resolve_and_check_cwd};
+use crate::metrics::Metrics;
 use crate::policy::PolicyEngine;
 use crate::snapshot::SnapshotStore;
-use crate::types::{AuditEvent, PolicyAction, PolicyDecision, RiskLevel, ToolKind, ToolRequest};
+use crate::types::{
+    AuditEvent, ExecOutput, PolicyAction, PolicyDecision, RiskLevel, ToolKind, ToolRequest,
+};
 
 /// The gateway core: policy + approval + snapshot + audit + execution, exposed
 /// as four MCP tools over a newline-delimited JSON-RPC 2.0 stdio server.
@@ -24,6 +27,7 @@ pub struct Gateway {
     snapshots: SnapshotStore,
     audit: AuditLog,
     runner: Runner,
+    metrics: Metrics,
 }
 
 /// Optional per-event fields for [`Gateway::append_audit`], grouped into a
@@ -37,18 +41,27 @@ struct AuditExtras {
 
 impl Gateway {
     pub fn new(config: Config, runner: Runner) -> Result<Self> {
+        Self::with_metrics(config, runner, Metrics::default())
+    }
+
+    /// Like [`Gateway::new`] but with an explicit metrics registry, so the
+    /// opt-in `--metrics-addr` HTTP server can share the same counters.
+    pub fn with_metrics(config: Config, runner: Runner, metrics: Metrics) -> Result<Self> {
         let policy = PolicyEngine::load(
             &config.policy_path,
             config.mode == GatewayMode::ReadOnlyOnly,
             config.opa_enabled,
         )?;
+        let remote_dir = (!config.snapshot_remote_dir.as_os_str().is_empty())
+            .then(|| config.snapshot_remote_dir.clone());
         Ok(Self {
             approvals: ApprovalStore::new(config.approvals_dir(), config.approval_ttl_secs),
-            snapshots: SnapshotStore::new(config.snapshots_dir()),
+            snapshots: SnapshotStore::with_remote(config.snapshots_dir(), remote_dir),
             audit: AuditLog::new(config.audit_log_path()),
             config,
             policy,
             runner,
+            metrics,
         })
     }
 
@@ -183,8 +196,10 @@ impl Gateway {
         let decision = self.decide_for(&req, &cwd);
 
         // Approval gate.
+        let verb = first_verb(&req.args).unwrap_or("_");
         match decision.action {
             PolicyAction::Deny => {
+                self.metrics.record_denial(req.tool.as_str(), verb);
                 let audit_hash = self.append_audit(
                     "denied",
                     &req,
@@ -210,6 +225,7 @@ impl Gateway {
                         .approvals
                         .verify_approved_for(id, req.tool, &req.args, &cwd)
                     {
+                        self.metrics.record_denial(req.tool.as_str(), verb);
                         let audit_hash = self.append_audit(
                             "denied",
                             &req,
@@ -230,6 +246,7 @@ impl Gateway {
                 } else {
                     match self.config.approval_mode {
                         ApprovalMode::AutoDeny => {
+                            self.metrics.record_denial(req.tool.as_str(), verb);
                             let audit_hash = self.append_audit(
                                 "denied",
                                 &req,
@@ -240,6 +257,7 @@ impl Gateway {
                             return Ok(denied_payload(&decision, audit_hash, None, None));
                         }
                         ApprovalMode::FileQueue => {
+                            self.metrics.record_approval_requested();
                             let record = self.approvals.create_pending(
                                 req.tool,
                                 req.args.clone(),
@@ -274,6 +292,7 @@ impl Gateway {
                                 &decision.reasons,
                             )?;
                             if !granted {
+                                self.metrics.record_denial(req.tool.as_str(), verb);
                                 let audit_hash = self.append_audit(
                                     "denied",
                                     &req,
@@ -302,11 +321,13 @@ impl Gateway {
             self.approvals
                 .consume(id)
                 .with_context(|| format!("failed to consume approval '{id}' after verification"))?;
+            self.metrics.record_approval_consumed();
         }
 
         // Execute through the runner (argv only, no shell).
         let timeout = Duration::from_secs(self.config.command_timeout_secs);
-        match self
+        let started = Instant::now();
+        let run_result = self
             .runner
             .run(
                 req.tool.as_str(),
@@ -315,8 +336,38 @@ impl Gateway {
                 timeout,
                 self.config.max_output_bytes,
             )
-            .await
+            .await;
+        self.metrics
+            .observe_exec(req.tool.as_str(), started.elapsed());
+        let outcome = match &run_result {
+            Ok(out) if out.exit_code == 0 => "success",
+            Ok(_) => "failed",
+            Err(_) => "error",
+        };
+        self.metrics.record_exec(req.tool.as_str(), outcome);
+
+        // Opt-in auto-rollback: when a `kubectl apply -f FILE` fails (non-zero
+        // exit, spawn error, or timeout) and a pre-execution snapshot exists,
+        // restore it. Never applies to terraform (state drift risk); helm and
+        // kustomize mutations capture no snapshot, so they never roll back.
+        let mut auto_rollback = None;
+        let failed = match &run_result {
+            Ok(out) => out.exit_code != 0,
+            Err(_) => true,
+        };
+        if failed
+            && self.config.auto_rollback
+            && snapshot_id.is_some()
+            && req.tool == ToolKind::Kubectl
+            && first_verb(&req.args) == Some("apply")
         {
+            let id = snapshot_id
+                .as_deref()
+                .expect("snapshot_id checked just above");
+            auto_rollback = Some(self.auto_rollback_restore(id, &req, &cwd, &decision, &run_result)?);
+        }
+
+        match run_result {
             Ok(out) => {
                 let audit_hash = self.append_audit(
                     "executed",
@@ -329,7 +380,7 @@ impl Gateway {
                         exit_code: Some(out.exit_code),
                     },
                 )?;
-                Ok(json!({
+                let mut payload = json!({
                     "status": "executed",
                     "risk": decision.risk,
                     "decision": decision,
@@ -340,7 +391,11 @@ impl Gateway {
                     "stderr": out.stderr,
                     "truncated": out.truncated,
                     "audit_hash": audit_hash,
-                }))
+                });
+                if let Some(rollback) = auto_rollback {
+                    payload["auto_rollback"] = rollback;
+                }
+                Ok(payload)
             }
             Err(err) => {
                 let audit_hash = self.append_audit(
@@ -354,11 +409,75 @@ impl Gateway {
                         ..Default::default()
                     },
                 )?;
-                Ok(json!({
+                let mut payload = json!({
                     "status": "error",
                     "risk": decision.risk,
                     "decision": decision,
                     "approval_id": req.approval_id,
+                    "snapshot_id": snapshot_id,
+                    "error": err.to_string(),
+                    "audit_hash": audit_hash,
+                });
+                if let Some(rollback) = auto_rollback {
+                    payload["auto_rollback"] = rollback;
+                }
+                Ok(payload)
+            }
+        }
+    }
+
+    /// Restores `snapshot_id` after a failed `kubectl apply` and audits the
+    /// outcome. Returns the `auto_rollback` payload fragment.
+    fn auto_rollback_restore(
+        &self,
+        snapshot_id: &str,
+        req: &ToolRequest,
+        cwd: &Path,
+        decision: &PolicyDecision,
+        run_result: &Result<ExecOutput>,
+    ) -> Result<Value> {
+        let exit_code = run_result.as_ref().ok().map(|out| out.exit_code);
+        match self.snapshots.restore_file(snapshot_id) {
+            Ok(meta) => {
+                self.metrics.record_auto_rollback("restored");
+                let audit_hash = self.append_audit(
+                    "auto_rollback",
+                    req,
+                    cwd,
+                    decision,
+                    AuditExtras {
+                        approval_id: req.approval_id.clone(),
+                        snapshot_id: Some(snapshot_id.to_string()),
+                        exit_code,
+                    },
+                )?;
+                eprintln!(
+                    "tfguard-mcp: auto-rollback restored {} from snapshot {snapshot_id}",
+                    meta.restore_target.display()
+                );
+                Ok(json!({
+                    "status": "restored",
+                    "snapshot_id": snapshot_id,
+                    "restore_target": meta.restore_target.display().to_string(),
+                    "audit_hash": audit_hash,
+                }))
+            }
+            Err(err) => {
+                self.metrics.record_auto_rollback("failed");
+                eprintln!("tfguard-mcp: auto-rollback failed (best effort): {err:#}");
+                let audit_hash = self.append_audit(
+                    "auto_rollback_error",
+                    req,
+                    cwd,
+                    decision,
+                    AuditExtras {
+                        approval_id: req.approval_id.clone(),
+                        snapshot_id: Some(snapshot_id.to_string()),
+                        exit_code,
+                    },
+                )?;
+                Ok(json!({
+                    "status": "failed",
                     "snapshot_id": snapshot_id,
                     "error": err.to_string(),
                     "audit_hash": audit_hash,
@@ -417,7 +536,10 @@ impl Gateway {
                     &path,
                     &format!("kubectl apply -f {file}"),
                 ) {
-                    Ok(meta) => Some(meta.id),
+                    Ok(meta) => {
+                        self.metrics.record_snapshot_save("file");
+                        Some(meta.id)
+                    }
                     Err(err) => {
                         eprintln!("tfguard-mcp: snapshot skipped (best effort): {err}");
                         None
@@ -434,7 +556,10 @@ impl Gateway {
                     &tfstate,
                     "terraform.tfstate before apply",
                 ) {
-                    Ok(meta) => Some(meta.id),
+                    Ok(meta) => {
+                        self.metrics.record_snapshot_save("file");
+                        Some(meta.id)
+                    }
                     Err(err) => {
                         eprintln!("tfguard-mcp: snapshot skipped (best effort): {err}");
                         None
@@ -565,12 +690,12 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "infra_exec",
-            "description": "Execute an allowlisted kubectl/terraform/docker command through policy, approval, snapshot and audit gates.",
+            "description": "Execute an allowlisted kubectl/terraform/docker/helm/kustomize command through policy, approval, snapshot and audit gates.",
             "inputSchema": {
                 "type": "object",
                 "required": ["tool", "args"],
                 "properties": {
-                    "tool": { "type": "string", "enum": ["kubectl", "terraform", "docker"] },
+                    "tool": { "type": "string", "enum": ["kubectl", "terraform", "docker", "helm", "kustomize"] },
                     "args": { "type": "array", "items": { "type": "string" } },
                     "cwd": { "type": "string", "description": "Working directory (optional; defaults to the current directory)" },
                     "approval_id": { "type": "string", "description": "Pre-approved approval id for a command that requires approval" }
@@ -584,7 +709,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["tool", "args"],
                 "properties": {
-                    "tool": { "type": "string", "enum": ["kubectl", "terraform", "docker"] },
+                    "tool": { "type": "string", "enum": ["kubectl", "terraform", "docker", "helm", "kustomize"] },
                     "args": { "type": "array", "items": { "type": "string" } },
                     "cwd": { "type": "string", "description": "Working directory (optional)" }
                 }
