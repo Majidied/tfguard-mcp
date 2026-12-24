@@ -90,13 +90,13 @@ auto_rollback = false            # opt-in: restore file snapshot after failed `k
 Policies are TOML (same format as the config, so one parser covers both). Two rule kinds:
 
 - `[[rules]]` match the command: `id`, `tool`, `action` (`allow` / `require_approval` / `deny`), `risk`, `match_subcommand`, `match_any_arg`, `reason`, `suggested_fix`.
-- `[[content_rules]]` scan file content: when args reference a local file (`-f FILE`) or the cwd contains `*.tf` for apply/plan, the rule's `pattern` (substring match) is checked against the file text.
+- `[[content_rules]]` scan file content: when args reference a local file (`-f FILE`) or the cwd contains `*.tf` for apply/plan, the rule's `pattern` (substring match) is checked against the file text. Matching is a case-sensitive substring test, so patterns must reflect the exact vocabulary used in manifests and values files; extend the shipped patterns with your organization's secret vocabulary.
 
 Built-in rules, applied after the file rules: unknown mutations default to deny (`default-deny-unknown-mutation`), `read_only_only` mode adds `mode-read-only-only`, and `terraform -auto-approve` is elevated to deny (`deny-tf-auto-approve`). Read-only classification is per tool: kubectl `get`, `describe`, `logs`, `explain`, `api-resources`, `api-versions`, `version`, `cluster-info`, `top`, `diff`; terraform `plan`, `validate`, `show`, `output`, `providers`, `graph`, `version`, and `fmt -check` (bare `fmt` rewrites files); docker `ps`, `images`, `inspect`, `logs`, `stats`, `info`, `version`, and `network ls` / `volume ls|inspect`; helm `list`, `status`, `get`, `history`, `template`, `show`, `lint`, `search`; kustomize `build`.
 
 OPA is optional. When `opa_enabled = true`, the `opa` binary is in `PATH`, and a `policy.rego` exists, the engine runs `opa eval` and folds a denial into the decision (`opa-eval-deny`). Without OPA installed, the pure-Rust engine handles everything.
 
-The shipped `policies/default.toml` denies `terraform destroy`, namespace deletion, `kubectl exec`, `helm uninstall`, and privileged containers or host-root mounts; requires approval for terraform apply/import/state, kubectl mutations, `helm install`, and docker mutations; allows `kustomize build`; and denies `0.0.0.0/0` and `privileged: true` in scanned file content. Helm values files (`-f` / `--values`) are scanned by the content rules on any helm subcommand.
+The shipped `policies/default.toml` denies `terraform destroy`, namespace deletion, `kubectl exec`, and privileged containers or host-root mounts; requires approval for terraform apply/import/state, kubectl mutations, `helm install`, `helm uninstall`, and docker mutations; allows `kustomize build`; and denies `0.0.0.0/0` and `privileged: true` in scanned file content. Helm values files (`-f` / `--values`) are scanned by the content rules on any helm subcommand; the shipped plaintext-secret patterns (`password`, `secret:`, `token:`, `api_key`, `private_key`) escalate such commands to approval so a human reviews credentials before they reach the cluster.
 
 ## Approvals
 
@@ -158,4 +158,4 @@ tests/
 
 Rust edition 2024 (rustc/cargo 1.100.0). Dependencies: `anyhow`, `chrono` (serde), `clap` 4.5 (derive), `hex`, `prometheus-client` 0.26 (derive-encode), `serde`, `serde_json`, `sha2`, `tokio` 1.45 (rt-multi-thread, macros, io-std, io-util, process, time, sync), `toml` 0.8, `uuid` 1.10 (v4, serde); `tempfile` as a dev-dependency. No YAML crate: config and policies are both TOML.
 
-Tested against kubectl v1.34.2, terraform v1.17.3, docker 29.9.1. The test suite (56 unit tests plus 13 end-to-end gateway tests) uses a mock runner and temp state directories; it never touches a live cluster.
+Tested against kubectl v1.34.2, terraform v1.17.3, docker 29.9.1. The test suite (58 unit tests plus 13 end-to-end gateway tests) uses a mock runner and temp state directories; it never touches a live cluster.

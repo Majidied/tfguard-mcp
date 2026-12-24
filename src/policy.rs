@@ -719,19 +719,81 @@ mod tests {
     }
 
     #[test]
-    fn helm_uninstall_denied() {
+    fn helm_uninstall_requires_approval() {
         let engine = default_engine();
         let tmp = tempfile::tempdir().unwrap();
         let decision = engine.evaluate(
             &req(ToolKind::Helm, &["uninstall", "my-release"]),
             tmp.path(),
         );
-        assert_eq!(decision.action, PolicyAction::Deny);
-        assert_eq!(decision.risk, RiskLevel::Critical);
+        assert_eq!(decision.action, PolicyAction::RequireApproval);
+        assert_eq!(decision.risk, RiskLevel::High);
         assert!(
             decision
                 .rule_ids
-                .contains(&"deny-helm-uninstall".to_string())
+                .contains(&"approve-helm-uninstall".to_string())
+        );
+    }
+
+    #[test]
+    fn helm_values_secret_pattern_requires_approval() {
+        let engine = default_engine();
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("values.yaml"),
+            "replicaCount: 1\nauth:\n  password: hunter2\n  token: abc123\n",
+        )
+        .unwrap();
+        // A values file with plaintext secrets escalates the install to approval.
+        let decision = engine.evaluate(
+            &req(
+                ToolKind::Helm,
+                &["install", "my-release", "./chart", "-f", "values.yaml"],
+            ),
+            tmp.path(),
+        );
+        assert_eq!(decision.action, PolicyAction::RequireApproval);
+        assert!(
+            decision
+                .rule_ids
+                .contains(&"approve-helm-install".to_string())
+        );
+        assert!(
+            decision
+                .rule_ids
+                .contains(&"approve-helm-values-password".to_string())
+        );
+        assert!(
+            decision
+                .rule_ids
+                .contains(&"approve-helm-values-token".to_string())
+        );
+    }
+
+    #[test]
+    fn helm_values_without_secrets_stay_on_command_rules() {
+        let engine = default_engine();
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("values.yaml"), "replicaCount: 3\n").unwrap();
+        // Clean values file: no content rule fires, install stays a plain approval.
+        let decision = engine.evaluate(
+            &req(
+                ToolKind::Helm,
+                &["install", "my-release", "./chart", "-f", "values.yaml"],
+            ),
+            tmp.path(),
+        );
+        assert_eq!(decision.action, PolicyAction::RequireApproval);
+        assert!(
+            decision
+                .rule_ids
+                .contains(&"approve-helm-install".to_string())
+        );
+        assert!(
+            !decision
+                .rule_ids
+                .iter()
+                .any(|id| id.starts_with("approve-helm-values-"))
         );
     }
 

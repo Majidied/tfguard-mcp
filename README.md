@@ -6,8 +6,8 @@ Safe MCP gateway for kubectl, terraform, docker, helm, and kustomize. An AI agen
 
 An AI agent with shell access can run `terraform destroy` or `kubectl delete namespace prod` with nothing in between. tfguard-mcp sits between the agent and the CLI and applies six gates to every call:
 
-1. **Allowlist** — only `kubectl`, `terraform`, `docker`, `helm`, `kustomize` (plus optional `opa`) can run. Everything else is denied. Helm read-only verbs (`list`, `status`, `get`, `history`, `template`, `show`, `lint`, `search`) execute without approval; `helm install` queues for approval, `helm uninstall` is denied. Kustomize is read-only for `build` only.
-2. **Policy** — declarative rules (`policies/default.toml`) plus content scans of referenced files (`.tf`, manifests). Unknown mutations default to deny.
+1. **Allowlist** — only `kubectl`, `terraform`, `docker`, `helm`, `kustomize` (plus optional `opa`) can run. Everything else is denied. Helm read-only verbs (`list`, `status`, `get`, `history`, `template`, `show`, `lint`, `search`) execute without approval; `helm install` and `helm uninstall` queue for approval. Kustomize is read-only for `build` only.
+2. **Policy** — declarative rules (`policies/default.toml`) plus content scans of referenced files (`.tf`, manifests, helm `values` files — plaintext-secret patterns such as `password` or `api_key` escalate to approval). Unknown mutations default to deny.
 3. **Approval** — mutating commands queue for human approval. One approval authorizes exactly one execution, bound to the command digest, so replay and bait-and-switch are blocked.
 4. **Snapshot** — `terraform.tfstate` and `-f` manifests are backed up (mode 0600) before any mutating run, so `rollback --id` can restore them. Backups can be mirrored to a remote directory (NFS/mount) and, opt-in, a failed `kubectl apply -f` triggers an automatic restore from the snapshot.
 5. **Execution** — argv-only subprocesses. No shell, timeout enforced, output capped at `max_output_bytes`.
@@ -148,4 +148,4 @@ Counter names are registered without the `_total` suffix: prometheus-client infe
 cargo test
 ```
 
-56 unit tests plus 13 end-to-end gateway tests (mock runner, temp state dirs; no live clusters touched).
+58 unit tests plus 13 end-to-end gateway tests (mock runner, temp state dirs; no live clusters touched).

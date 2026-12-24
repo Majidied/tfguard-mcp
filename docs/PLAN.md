@@ -1,6 +1,6 @@
 # tfguard-mcp Plan
 
-Build order for the gateway, phase by phase. Each phase lands one module (or one surface), with its own tests, and is only done when its verify command passes. All sixteen phases are complete; the suite stands at 56 unit tests plus 13 end-to-end gateway tests.
+Build order for the gateway, phase by phase. Each phase lands one module (or one surface), with its own tests, and is only done when its verify command passes. All sixteen phases are complete; the suite stands at 58 unit tests plus 13 end-to-end gateway tests.
 
 | # | Phase | Scope | Verify | Status |
 |---|-------|-------|--------|--------|
@@ -27,6 +27,6 @@ Ordering rationale: types and config come first because everything else depends 
 
 ```bash
 cargo clippy --all-targets -- -D warnings   # must stay warning-free
-cargo test --all-targets                    # 56 unit + 13 e2e, all passing
+cargo test --all-targets                    # 58 unit + 13 e2e, all passing
 cargo run -- doctor                         # binaries, policy syntax, state dir, audit chain
 ```

@@ -68,13 +68,13 @@ reason = "Mutating helm command requires human approval"
 suggested_fix = "Run `helm template` or `helm diff` to review the rendered manifests first."
 
 [[rules]]
-id = "deny-helm-uninstall"
+id = "approve-helm-uninstall"
 tool = "helm"
-action = "deny"
-risk = "critical"
+action = "require_approval"
+risk = "high"
 match_subcommand = ["uninstall"]
-reason = "Uninstalling a helm release is blocked by default policy"
-suggested_fix = "Run `helm uninstall` manually after review, or use `helm rollback` to a known revision."
+reason = "Uninstalling a helm release requires human approval"
+suggested_fix = "Review the release with `helm history` / `helm get` first, or use `helm rollback` to a known revision."
 
 [[rules]]
 id = "allow-kustomize-build"
@@ -102,3 +102,50 @@ risk = "critical"
 pattern = "privileged: true"
 reason = "Privileged Kubernetes container detected in manifest"
 suggested_fix = "Set securityContext.privileged: false and drop unnecessary capabilities."
+
+# Helm values files are scanned on any subcommand; these catch plaintext secrets
+# in values.yaml. Patterns are case-sensitive substrings; extend with your org's vocabulary.
+[[content_rules]]
+id = "approve-helm-values-password"
+tool = "helm"
+action = "require_approval"
+risk = "high"
+pattern = "password"
+reason = "Potential plaintext password detected in helm values file"
+suggested_fix = "Reference an existing Kubernetes Secret (existingSecret / secretKeyRef) or an external secret store instead of plaintext values."
+
+[[content_rules]]
+id = "approve-helm-values-secret"
+tool = "helm"
+action = "require_approval"
+risk = "high"
+pattern = "secret:"
+reason = "Potential plaintext secret detected in helm values file"
+suggested_fix = "Reference an existing Kubernetes Secret (existingSecret / secretKeyRef) or an external secret store instead of plaintext values."
+
+[[content_rules]]
+id = "approve-helm-values-token"
+tool = "helm"
+action = "require_approval"
+risk = "high"
+pattern = "token:"
+reason = "Potential plaintext token detected in helm values file"
+suggested_fix = "Reference an existing Kubernetes Secret (existingSecret / secretKeyRef) or an external secret store instead of plaintext values."
+
+[[content_rules]]
+id = "approve-helm-values-api-key"
+tool = "helm"
+action = "require_approval"
+risk = "high"
+pattern = "api_key"
+reason = "Potential plaintext API key detected in helm values file"
+suggested_fix = "Reference an existing Kubernetes Secret (existingSecret / secretKeyRef) or an external secret store instead of plaintext values."
+
+[[content_rules]]
+id = "approve-helm-values-private-key"
+tool = "helm"
+action = "require_approval"
+risk = "high"
+pattern = "private_key"
+reason = "Potential plaintext private key detected in helm values file"
+suggested_fix = "Reference an existing Kubernetes Secret (existingSecret / secretKeyRef) or an external secret store instead of plaintext values."

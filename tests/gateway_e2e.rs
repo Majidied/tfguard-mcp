@@ -516,28 +516,40 @@ async fn e2e_helm_install_requires_approval_then_executes() {
 }
 
 #[tokio::test]
-async fn e2e_helm_uninstall_denied_never_runs_runner() {
-    let h = harness(vec![outcome("this must never run")]);
+async fn e2e_helm_uninstall_requires_approval_then_executes() {
+    let h = harness(vec![outcome("uninstall complete\n")]);
 
-    let payload = exec(
+    // 1. helm uninstall queues an approval instead of running.
+    let first = exec(
         &h.gateway,
         exec_args("helm", &["uninstall", "my-release"], h.cwd()),
     )
     .await;
-    assert_eq!(payload["status"], "denied");
-    assert_eq!(payload["risk"], "critical");
+    assert_eq!(first["status"], "pending_approval");
+    assert_eq!(first["risk"], "high");
     assert!(
-        payload["decision"]["rule_ids"]
+        first["decision"]["rule_ids"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|id| id == "deny-helm-uninstall")
+            .any(|id| id == "approve-helm-uninstall")
     );
-    assert_eq!(
-        h.queued(),
-        1,
-        "runner must never be reached for denied commands"
-    );
+    assert_eq!(h.queued(), 1, "runner untouched while pending");
+
+    // 2. Human approves, then the same command runs exactly once.
+    let id = first["approval_id"]
+        .as_str()
+        .expect("approval_id")
+        .to_string();
+    assert_eq!(approve(&h, &id).await, ApprovalStatus::Approved);
+    let mut approved_req = exec_args("helm", &["uninstall", "my-release"], h.cwd());
+    approved_req["approval_id"] = json!(id);
+    let second = exec(&h.gateway, approved_req).await;
+    assert_eq!(second["status"], "executed");
+    assert_eq!(h.queued(), 0, "mock must have been called exactly once");
+
+    let report = h.verify_audit();
+    assert!(report.valid, "audit chain invalid: {:?}", report.reason);
 }
 
 #[tokio::test]
