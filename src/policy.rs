@@ -690,7 +690,11 @@ mod tests {
                 "helm {} must be allowed",
                 args.join(" ")
             );
-            assert!(decision.read_only, "helm {} must be read-only", args.join(" "));
+            assert!(
+                decision.read_only,
+                "helm {} must be read-only",
+                args.join(" ")
+            );
         }
     }
 
@@ -705,7 +709,11 @@ mod tests {
             let decision = engine.evaluate(&req(ToolKind::Helm, &args), tmp.path());
             assert_eq!(decision.action, PolicyAction::RequireApproval);
             assert_eq!(decision.risk, RiskLevel::High);
-            assert!(decision.rule_ids.contains(&"approve-helm-install".to_string()));
+            assert!(
+                decision
+                    .rule_ids
+                    .contains(&"approve-helm-install".to_string())
+            );
             assert!(!decision.read_only);
         }
     }
@@ -720,7 +728,11 @@ mod tests {
         );
         assert_eq!(decision.action, PolicyAction::Deny);
         assert_eq!(decision.risk, RiskLevel::Critical);
-        assert!(decision.rule_ids.contains(&"deny-helm-uninstall".to_string()));
+        assert!(
+            decision
+                .rule_ids
+                .contains(&"deny-helm-uninstall".to_string())
+        );
     }
 
     #[test]
@@ -729,7 +741,15 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         // `helm repo add` mutates local helm config; no rule covers it.
         let decision = engine.evaluate(
-            &req(ToolKind::Helm, &["repo", "add", "bitnami", "https://charts.bitnami.com/bitnami"]),
+            &req(
+                ToolKind::Helm,
+                &[
+                    "repo",
+                    "add",
+                    "bitnami",
+                    "https://charts.bitnami.com/bitnami",
+                ],
+            ),
             tmp.path(),
         );
         assert_eq!(decision.action, PolicyAction::Deny);
@@ -747,11 +767,18 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         // Fail closed: referenced values file cannot be inspected.
         let decision = engine.evaluate(
-            &req(ToolKind::Helm, &["install", "my-release", "./chart", "-f", "missing.yaml"]),
+            &req(
+                ToolKind::Helm,
+                &["install", "my-release", "./chart", "-f", "missing.yaml"],
+            ),
             tmp.path(),
         );
         assert_eq!(decision.action, PolicyAction::Deny);
-        assert!(decision.rule_ids.contains(&"content-file-unreadable".to_string()));
+        assert!(
+            decision
+                .rule_ids
+                .contains(&"content-file-unreadable".to_string())
+        );
     }
 
     #[test]
@@ -765,7 +792,11 @@ mod tests {
         assert_eq!(decision.action, PolicyAction::Allow);
         assert_eq!(decision.risk, RiskLevel::Low);
         assert!(decision.read_only);
-        assert!(decision.rule_ids.contains(&"allow-kustomize-build".to_string()));
+        assert!(
+            decision
+                .rule_ids
+                .contains(&"allow-kustomize-build".to_string())
+        );
         assert!(PolicyEngine::classify_read_only(
             ToolKind::Kustomize,
             &args(&["build", "./overlays/prod"])

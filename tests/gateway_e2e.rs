@@ -44,9 +44,12 @@ fn harness_with(outcomes: Vec<MockOutcome>, overrides: Config) -> Harness {
     };
     let queue: Arc<Mutex<VecDeque<MockOutcome>>> = Arc::new(Mutex::new(outcomes.into()));
     let metrics = Metrics::default();
-    let gateway =
-        Gateway::with_metrics(config.clone(), Runner::Mock(Arc::clone(&queue)), metrics.clone())
-            .unwrap();
+    let gateway = Gateway::with_metrics(
+        config.clone(),
+        Runner::Mock(Arc::clone(&queue)),
+        metrics.clone(),
+    )
+    .unwrap();
     Harness {
         tmp,
         config,
@@ -284,7 +287,10 @@ async fn e2e_auto_rollback_restores_file_after_failed_kubectl_apply() {
         auto_rollback: true,
         ..Config::default()
     };
-    let h = harness_with(vec![failing_outcome("error: unable to apply manifest")], config);
+    let h = harness_with(
+        vec![failing_outcome("error: unable to apply manifest")],
+        config,
+    );
 
     let deploy = h.cwd().join("deploy.yaml");
     let original = b"kind: ConfigMap\nmetadata:\n  name: app\n".to_vec();
@@ -494,7 +500,10 @@ async fn e2e_helm_install_requires_approval_then_executes() {
     assert_eq!(h.queued(), 1, "runner untouched while pending");
 
     // 2. Human approves, then the same command runs exactly once.
-    let id = first["approval_id"].as_str().expect("approval_id").to_string();
+    let id = first["approval_id"]
+        .as_str()
+        .expect("approval_id")
+        .to_string();
     assert_eq!(approve(&h, &id).await, ApprovalStatus::Approved);
     let mut approved_req = exec_args("helm", &["install", "my-release", "./chart"], h.cwd());
     approved_req["approval_id"] = json!(id);
@@ -524,7 +533,11 @@ async fn e2e_helm_uninstall_denied_never_runs_runner() {
             .iter()
             .any(|id| id == "deny-helm-uninstall")
     );
-    assert_eq!(h.queued(), 1, "runner must never be reached for denied commands");
+    assert_eq!(
+        h.queued(),
+        1,
+        "runner must never be reached for denied commands"
+    );
 }
 
 #[tokio::test]
@@ -559,11 +572,7 @@ async fn e2e_gateway_metrics_track_exec_denial_and_approvals() {
     assert_eq!(payload["status"], "executed");
 
     // Denied mutation: denial counter with tool + verb labels.
-    let payload = exec(
-        &h.gateway,
-        exec_args("terraform", &["destroy"], h.cwd()),
-    )
-    .await;
+    let payload = exec(&h.gateway, exec_args("terraform", &["destroy"], h.cwd())).await;
     assert_eq!(payload["status"], "denied");
 
     // Approved mutation: approval requested + consumed counters.
@@ -607,5 +616,8 @@ async fn e2e_gateway_metrics_track_exec_denial_and_approvals() {
         body.contains("tfguard_snapshot_saves_total{kind=\"file\"} 1"),
         "{body}"
     );
-    assert!(body.contains("tfguard_exec_duration_seconds_count{tool=\"kubectl\"} 1"), "{body}");
+    assert!(
+        body.contains("tfguard_exec_duration_seconds_count{tool=\"kubectl\"} 1"),
+        "{body}"
+    );
 }

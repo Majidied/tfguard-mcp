@@ -364,7 +364,8 @@ impl Gateway {
             let id = snapshot_id
                 .as_deref()
                 .expect("snapshot_id checked just above");
-            auto_rollback = Some(self.auto_rollback_restore(id, &req, &cwd, &decision, &run_result)?);
+            auto_rollback =
+                Some(self.auto_rollback_restore(id, &req, &cwd, &decision, &run_result)?);
         }
 
         match run_result {

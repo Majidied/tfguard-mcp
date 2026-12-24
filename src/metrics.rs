@@ -15,7 +15,7 @@ use std::time::Duration;
 use prometheus_client::encoding::text::encode;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
-use prometheus_client::metrics::histogram::{exponential_buckets, Histogram};
+use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
 use prometheus_client::registry::Registry;
 
 /// Prometheus label set: ordered `(name, value)` pairs.
@@ -242,16 +242,17 @@ mod tests {
         }
         // Labels are encoded in insertion order; counters reflect every call.
         assert!(
-            body.contains(
-                "tfguard_exec_total{tool=\"kubectl\",outcome=\"success\"} 1",
-            ),
+            body.contains("tfguard_exec_total{tool=\"kubectl\",outcome=\"success\"} 1",),
             "{body}"
         );
         assert!(
             body.contains("tfguard_denied_total{tool=\"terraform\",verb=\"destroy\"} 1"),
             "{body}"
         );
-        assert!(body.contains("tfguard_auto_rollback_total{status=\"failed\"} 1"), "{body}");
+        assert!(
+            body.contains("tfguard_auto_rollback_total{status=\"failed\"} 1"),
+            "{body}"
+        );
     }
 
     #[test]
@@ -300,10 +301,7 @@ mod tests {
         stream.read_to_end(&mut buf).unwrap();
         let response = String::from_utf8_lossy(&buf).to_string();
         assert!(response.contains("HTTP/1.1 200 OK"), "{response}");
-        assert!(
-            response.contains("tfguard_exec_total"),
-            "{response}"
-        );
+        assert!(response.contains("tfguard_exec_total"), "{response}");
 
         let mut stream = TcpStream::connect(addr).unwrap();
         stream

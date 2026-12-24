@@ -87,8 +87,9 @@ impl SnapshotStore {
     }
 
     fn mirror_files(&self, meta: &SnapshotMeta, remote: &Path) -> Result<()> {
-        fs::create_dir_all(remote)
-            .with_context(|| format!("failed to create remote snapshot dir {}", remote.display()))?;
+        fs::create_dir_all(remote).with_context(|| {
+            format!("failed to create remote snapshot dir {}", remote.display())
+        })?;
         let sources = [
             meta.backup_file.clone(),
             self.dir.join(format!("{}.json", meta.id)),
@@ -103,18 +104,14 @@ impl SnapshotStore {
                 // validation, but never truncate a file onto itself).
                 continue;
             }
-            fs::copy(&src, &dst)
-                .with_context(|| format!("failed to mirror {} to {}", src.display(), dst.display()))?;
+            fs::copy(&src, &dst).with_context(|| {
+                format!("failed to mirror {} to {}", src.display(), dst.display())
+            })?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 fs::set_permissions(&dst, fs::Permissions::from_mode(0o600)).with_context(
-                    || {
-                        format!(
-                            "failed to set 0600 permissions on {}",
-                            dst.display()
-                        )
-                    },
+                    || format!("failed to set 0600 permissions on {}", dst.display()),
                 )?;
             }
         }
